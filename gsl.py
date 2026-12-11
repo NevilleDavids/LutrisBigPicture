@@ -11,7 +11,7 @@ Design: the supervisor (`session`) is the only long-lived process. It sleeps in 
 on the gamepad's key events. The UI (pygame) only exists as short-lived child processes
 while the grid or the Guide menu is on screen, so nothing renders while you play.
 """
-import hashlib, json, os, re, secrets, selectors, shlex, signal, socket, sqlite3, subprocess, sys, time
+import hashlib, importlib.util, json, os, re, secrets, shutil, selectors, shlex, signal, socket, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -26,6 +26,8 @@ DEFAULTS = {
     "lutris": ["lutris"],                  # flatpak: ["flatpak","run","net.lutris.Lutris"]
     "lutris_data": None,                   # auto-detected (native + flatpak)
     "pause_on_menu": True,                 # SIGSTOP the game while the Guide menu is open
+    "close_grace": 10,                     # seconds the game gets after a window-close request
+    "isolate_lutris_dbus": True,           # private D-Bus per launch so a desktop Lutris can't hijack it
     "hotkey": "BTN_MODE",                  # Guide / PS button
     "combo": ["BTN_SELECT", "BTN_START"],  # fallback for pads with no Guide button ([] to disable)
 }
@@ -124,12 +126,82 @@ def signal_all(pids, sig):
             pass
 
 
-def kill_game(token, wrapper):
-    for sig, grace in ((signal.SIGTERM, 6), (signal.SIGKILL, 0)):
-        signal_all(game_pids(token, wrapper), sig)
-        end = time.time() + grace
-        while time.time() < end and game_pids(token, wrapper):
+def comm(pid):
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError:
+        return ""
+
+
+def request_close(pids):
+    """Send WM_DELETE_WINDOW to the game's windows (what clicking X does). Needs python-xlib;
+    returns False if unavailable or nothing accepted it, so the caller falls through to signals."""
+    try:
+        from Xlib import X, display
+        from Xlib.protocol import event
+    except ImportError:
+        return False
+    sent = False
+    try:
+        d = display.Display()
+        pid_atom, proto, delete = (d.intern_atom(n) for n in ("_NET_WM_PID", "WM_PROTOCOLS", "WM_DELETE_WINDOW"))
+        for w in d.screen().root.query_tree().children:
+            try:
+                p = w.get_full_property(pid_atom, X.AnyPropertyType)
+                if p and p.value[0] in pids and delete in (w.get_wm_protocols() or []):
+                    w.send_event(event.ClientMessage(window=w, client_type=proto,
+                                                     data=(32, [delete, X.CurrentTime, 0, 0, 0])))
+                    sent = True
+            except Exception:
+                continue
+        d.flush(); d.close()
+    except Exception:
+        return False
+    return sent
+
+
+def log(msg):
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        with open(CACHE / "gsl.log", "a") as f:
+            f.write(f"{time.strftime('%F %T')} {msg}\n")
+    except OSError:
+        pass
+
+
+def close_game(token, wrapper, grace):
+    """Escalating shutdown: window-close request -> SIGTERM game -> SIGTERM wineserver -> SIGKILL.
+    Each stage is logged to ~/.cache/gsl/gsl.log so you can see how a given game actually exited."""
+    live = lambda: game_pids(token, wrapper)
+    t0 = time.time()
+
+    def wait(sec, only_wineserver=False):
+        end = time.time() + sec
+        while time.time() < end:
+            ps = live()
+            if not ps or (only_wineserver and all(comm(p) == "wineserver" for p in ps)):
+                return True
             time.sleep(0.3)
+        return False
+
+    if request_close(set(live())):
+        log("close: window-close request sent")
+        if wait(grace):
+            log(f"close: exited cleanly after {time.time() - t0:.1f}s")
+            return
+        log(f"close: still running after {grace}s")
+    else:
+        log("close: no window accepted a close request (python-xlib missing, or no WM_DELETE_WINDOW)")
+    log("close: SIGTERM to game processes")
+    signal_all([p for p in live() if comm(p) != "wineserver"], signal.SIGTERM)
+    wait(6, only_wineserver=True)          # let the game flush before the prefix goes away
+    log("close: SIGTERM to wineserver / stragglers")
+    signal_all(live(), signal.SIGTERM)
+    if wait(5):
+        log(f"close: exited after SIGTERM ({time.time() - t0:.1f}s)")
+    else:
+        log("close: SIGKILL (game ignored SIGTERM)")
+        signal_all(live(), signal.SIGKILL)
 
 
 def only_keys(fd):
@@ -201,12 +273,17 @@ def session(arg=None):
             except BlockingIOError:
                 pass
             except OSError:  # unplugged
-                sel.unregister(o); devs.pop(o.path, None); o.close()
+                sel.unregister(o); devs.pop(o.path, None); o.close(); held.clear()
         return out
+
+    active = {"token": None, "wrap": False}
 
     def ui(*a):
         r = subprocess.run([sys.executable, SELF, "ui", *a], capture_output=True, text=True)
         if r.returncode:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            with open(CACHE / "ui.log", "a") as f:
+                f.write(f"--- {time.ctime()} ui {a[:1]} rc={r.returncode}\n{r.stderr}\n")
             sys.stderr.write(r.stderr)
         return r.returncode, (r.stdout.strip().splitlines() or [""])[-1]
 
@@ -215,18 +292,31 @@ def session(arg=None):
         if pause:
             signal_all(game_pids(token, wrap), signal.SIGSTOP)
         try:
-            _, out = ui("menu", game["name"])
+            r = subprocess.run([sys.executable, SELF, "ui", "menu", game["name"]],
+                               capture_output=True, text=True, timeout=900)
+            out = r.stdout.split()
+        except subprocess.TimeoutExpired:  # hung menu: never leave the game frozen
+            out = []
         finally:
             if pause:
                 signal_all(game_pids(token, wrap), signal.SIGCONT)
-        return out or "resume"
+        return out[-1] if out else "resume"
 
     def play(game):
         token, wrap = secrets.token_hex(8), game.get("src") == "lutris"
         env = dict(os.environ, GSL_INSIDE="1", GSL_TOKEN=token)
-        t0, seen, nxt, due = time.time(), False, None, 0
-        root = subprocess.Popen(game["cmd"], env=env, start_new_session=True,
-                                stdin=DN, stdout=DN, stderr=DN)
+        cmd = list(game["cmd"])
+        if wrap and c["isolate_lutris_dbus"] and shutil.which("dbus-run-session"):
+            cmd = ["dbus-run-session", "--"] + cmd  # private bus: no hand-off to a desktop Lutris
+        CACHE.mkdir(parents=True, exist_ok=True)
+        logp = CACHE / "launch.log"
+        log = open(logp, "wb")
+        log.write(f"{time.ctime()}: {shlex.join(cmd)}\n".encode()); log.flush()
+        active.update(token=token, wrap=wrap)
+        t0, seen, nxt, due, notice = time.time(), False, None, 0, None
+        root = subprocess.Popen(cmd, env=env, start_new_session=True,
+                                stdin=DN, stdout=log, stderr=subprocess.STDOUT)
+        log.close()
         while True:
             for kind, v in poll(due - time.time()):
                 if kind == "launch":
@@ -234,17 +324,36 @@ def session(arg=None):
                 elif kind == "hotkey" and v >= t0:  # ignore presses made before this launch
                     r = overlay(game, token, wrap)
                     if r != "resume":
-                        kill_game(token, wrap)
-                        return nxt, r == "quit"
+                        close_game(token, wrap, c["close_grace"])
+                        active["token"] = None
+                        return nxt, r == "quit", None
             if time.time() < due:
                 continue
             due = time.time() + 3
             pids = game_pids(token, wrap)
             seen = seen or bool(pids)
-            if root.poll() is not None and not pids and (seen or time.time() - t0 > 25):
-                return nxt, False
+            rc = root.poll()
+            if rc is not None and not pids:
+                if seen:
+                    break
+                if rc:
+                    notice = f"'{game['name']}' failed to start (exit {rc}). Log: {logp}"
+                    break
+                if time.time() - t0 > 25:
+                    notice = f"'{game['name']}' did not start. Log: {logp}"
+                    break
+        active["token"] = None
+        return nxt, False, notice
 
+    def cleanup():  # supervisor is going away: never leave a frozen or orphaned game behind
+        if active["token"]:
+            signal_all(game_pids(active["token"], active["wrap"]), signal.SIGCONT)
+            close_game(active["token"], active["wrap"], 3)
+
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sg, lambda *_: sys.exit(0))  # let the finally blocks run
     scan()
+    notice = None if devs else "No gamepad with a Guide button detected - the in-game menu is unavailable until one connects"
     try:
         pend = resolve(arg) if arg else None
         while True:
@@ -252,15 +361,22 @@ def session(arg=None):
                 if kind == "launch":
                     pend = resolve(v)
             if not pend:
-                rc, line = ui("home")
-                if rc or not line:
+                for _ in range(3):  # tolerate a crashing UI, but not forever
+                    rc, line = ui("home", *([notice] if notice else []))
+                    if not rc:
+                        break
+                    time.sleep(1)
+                else:
                     break
-                pend = json.loads(line)
-            nxt, quit_ = play(pend)
+                if not line:
+                    break
+                pend, notice = json.loads(line), None
+            nxt, quit_, notice = play(pend)
             if quit_:
                 break
             pend = resolve(nxt) if nxt else None
     finally:
+        cleanup()
         SOCK.unlink(missing_ok=True)
 
 
@@ -357,10 +473,10 @@ def run_ui(mode, args):
             thumbs[key] = s
         return thumbs[key]
 
-    def home():
+    def home(notice=None):
         games, sel, top = all_games(), 0, 0
         tw, th, gap = int(210 * k), int(315 * k), int(36 * k)
-        head, foot = int(130 * k), int(90 * k)
+        head, foot = int(130 * k), int(130 * k)
         cols = max(1, (W - gap) // (tw + gap))
         rows = max(1, (H - head - foot) // (th + gap))
         x0 = (W - (cols * (tw + gap) - gap)) // 2
@@ -388,6 +504,8 @@ def run_ui(mode, args):
             if n:
                 nm = F[46].render(fit(F[46], games[sel]["name"], W // 2), True, FG)
                 scr.blit(nm, (W - x0 - nm.get_width(), int(48 * k)))
+            if notice:
+                scr.blit(F[30].render(fit(F[30], notice, W - 2 * x0), True, (255, 170, 90)), (x0, H - int(110 * k)))
             hint = F[30].render("A  Launch      Y  Rescan      Start  Menu", True, DIM)
             scr.blit(hint, (x0, H - int(60 * k)))
             pygame.display.flip()
@@ -401,7 +519,7 @@ def run_ui(mode, args):
             elif a == "start" and pick("Launcher", ["Back", "Quit launcher"]) == 1: return None
 
     if mode == "home":
-        g = home()
+        g = home(args[0] if args else None)
         print(json.dumps(g) if g else "")
     else:
         i = pick(args[0] if args else "Game", ["Resume", "Close game", "Quit launcher"])
@@ -419,6 +537,12 @@ def cmd_open(arg=None):
         return
     except OSError:
         pass
+    missing = [m for m in ("evdev", "pygame") if importlib.util.find_spec(m) is None]
+    if missing:
+        sys.exit(f"gsl: missing Python modules: {', '.join(missing)} "
+                 "(Ubuntu: sudo apt install python3-evdev python3-pygame)")
+    if not shutil.which("gamescope"):
+        sys.exit("gsl: gamescope not found in PATH")
     os.execvp("gamescope", ["gamescope", *cfg()["gamescope_args"], "--",
                             sys.executable, SELF, "session", *([arg] if arg else [])])
 
